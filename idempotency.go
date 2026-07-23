@@ -36,3 +36,13 @@ type Store struct {
 	ttl  time.Duration
 	now  func() time.Time // injectable clock so TTL is testable without sleeping
 }
+
+// New returns a Store whose completed records are retained for ttl before they
+// become eligible for eviction. It uses the real wall clock.
+func New(ttl time.Duration) *Store {
+	return &Store{
+		recs: make(map[string]*record),
+		ttl:  ttl,
+		now:  time.Now,
+	}
+}
