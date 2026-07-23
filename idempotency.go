@@ -70,29 +70,29 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		rec, isNew := s.begin(key, fp)
-		if !isNew {
-			if rec.fingerprint != fp {
-				// Same key, different request (body or route). The key no
-				// longer identifies one operation, so we refuse rather than
-				// answer the wrong question. Checked before running/completed
-				// because a mismatched key is invalid either way.
-				http.Error(w, "idempotency key reused for a different request", http.StatusUnprocessableEntity)
-				return
-			}
-			if rec.state == running {
-				// A first execution is still in flight for this key. The
-				// client already retries (that's why it sent a key), so reject
-				// fast rather than block a goroutine waiting for it to finish.
-				w.Header().Set("Retry-After", "1")
-				http.Error(w, "request with this key is already in progress", http.StatusConflict)
-				return
-			}
+		rec, out := s.check(key, fp)
+		switch out {
+		case outcomeMismatch:
+			// Same key, different request (body or route). The key no longer
+			// identifies one operation, so we refuse rather than answer the
+			// wrong question.
+			http.Error(w, "idempotency key reused for a different request", http.StatusUnprocessableEntity)
+			return
+		case outcomeInFlight:
+			// A first execution is still in flight for this key. The client
+			// already retries (that's why it sent a key), so reject fast rather
+			// than block a goroutine waiting for it to finish.
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "request with this key is already in progress", http.StatusConflict)
+			return
+		case outcomeReplay:
+			// Completed record is terminal and never mutated again, so reading
+			// its stored response here without the lock is safe.
 			replay(w, rec)
 			return
 		}
 
-		// First time for this key: run the handler and store its response.
+		// outcomeExecute: first time for this key: run the handler and store it.
 		cw := &capture{ResponseWriter: w}
 		panicked := true // set to false only if the handler returns normally
 		func() {
@@ -223,12 +223,22 @@ func (c *capture) Write(b []byte) (int, error) {
 	return c.ResponseWriter.Write(b)
 }
 
-// begin is the atomic check-and-set at the heart of the library. Under the lock
-// it either returns the record already stored for key (isNew=false), or creates
-// a fresh running record, inserts it, and returns it (isNew=true). This is the
-// only place a key transitions nil->running, so at most one caller per key ever
-// gets isNew=true and is allowed to execute the handler.
-func (s *Store) begin(key string, fp [32]byte) (rec *record, isNew bool) {
+// outcome is what check decided the middleware should do with a request.
+type outcome int
+
+const (
+	outcomeExecute  outcome = iota // no live record: run the handler (this call owns the key)
+	outcomeInFlight                // a first execution is still running
+	outcomeMismatch                // key reused for a different request
+	outcomeReplay                  // completed: return the stored response
+)
+
+// check is the atomic decision at the heart of the library. Holding the lock, it
+// reads the current record's state and decides the outcome, so no state field is
+// ever read unlocked (that would race with finish/sweep). For outcomeExecute it
+// also creates and inserts the running record — the only place a key transitions
+// nil->running, so at most one caller per key ever gets outcomeExecute.
+func (s *Store) check(key string, fp [32]byte) (rec *record, out outcome) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -237,12 +247,19 @@ func (s *Store) begin(key string, fp [32]byte) (rec *record, isNew bool) {
 		// window has closed, so this counts as a fresh request. Running records
 		// are never expired here — an execution in flight still owns the key.
 		if !(existing.state == completed && s.now().After(existing.expiresAt)) {
-			return existing, false
+			switch {
+			case existing.fingerprint != fp:
+				return existing, outcomeMismatch
+			case existing.state == running:
+				return existing, outcomeInFlight
+			default:
+				return existing, outcomeReplay
+			}
 		}
 	}
 	rec = &record{state: running, fingerprint: fp}
 	s.recs[key] = rec
-	return rec, true
+	return rec, outcomeExecute
 }
 
 // fingerprint reads r's body and returns a SHA-256 over method+path+body, which

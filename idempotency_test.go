@@ -3,6 +3,7 @@ package idempotency
 import (
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -174,6 +175,61 @@ func TestSweepEvictsExpiredKeepsRunning(t *testing.T) {
 	}
 	if n := s.size(); n != 1 {
 		t.Fatalf("store size = %d, want 1", n)
+	}
+}
+
+// TestConcurrentDuplicatesRunOnce hammers one key with many simultaneous
+// requests and asserts the handler runs exactly once. Every response must be
+// coherent: the single winner gets the real 2xx, the racers that arrive while
+// it runs get 409. Run with -race to prove there is no data race on the store.
+func TestConcurrentDuplicatesRunOnce(t *testing.T) {
+	const n = 50
+	release := make(chan struct{})
+	var calls atomic.Int32
+	s := New(time.Hour)
+	h := s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		<-release // hold the winner open so the rest genuinely race in-flight
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte("ok"))
+	}))
+
+	codes := make([]int, n)
+	var wg sync.WaitGroup
+	var start sync.WaitGroup
+	start.Add(1)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			start.Wait() // line everyone up so they fire together
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, newRequest("k1", "body"))
+			codes[i] = rr.Code
+		}(i)
+	}
+	start.Done() // fire
+
+	// Wait until the winner is inside the handler, then release it. The winner
+	// is whichever goroutine got isNew=true and incremented calls.
+	for calls.Load() == 0 {
+		runtime.Gosched()
+	}
+	close(release)
+	wg.Wait()
+
+	// The core guarantee: the handler body ran exactly once, no matter how the
+	// 50 requests interleaved.
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("handler called %d times, want 1", got)
+	}
+	// Every response must be coherent. A racer that arrived while the winner was
+	// running gets 409; one that arrived after it completed gets a replayed 201.
+	// Both are valid; anything else is a bug.
+	for i, c := range codes {
+		if c != http.StatusCreated && c != http.StatusConflict {
+			t.Fatalf("goroutine %d got status %d, want 201 or 409", i, c)
+		}
 	}
 }
 
