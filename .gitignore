@@ -1,10 +1,5 @@
-# The assessment brief — not ours to share, keep out of the bundle
 Backend Technical Assessment VectorShift.pdf
-
-# Working-agreement notes — how we built it, not part of the library
 CLAUDE.md
-
-# Go
 /bin/
 *.test
 *.out
