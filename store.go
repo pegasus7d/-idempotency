@@ -97,12 +97,20 @@ func (s *Store) finish(key string, rec *record, cw *capture) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if cw.status >= 500 {
+	// A handler that returns without calling WriteHeader relied on net/http's
+	// implicit 200. capture.status is still 0 in that case, so normalize it —
+	// otherwise replay would emit an invalid WriteHeader(0).
+	status := cw.status
+	if !cw.wroteHeader {
+		status = http.StatusOK
+	}
+
+	if status >= 500 {
 		delete(s.recs, key)
 		return
 	}
 	rec.state = completed
-	rec.status = cw.status
+	rec.status = status
 	rec.header = cw.Header().Clone()
 	rec.body = cw.body.Bytes()
 	rec.expiresAt = s.now().Add(s.ttl)

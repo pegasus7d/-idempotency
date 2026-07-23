@@ -263,6 +263,35 @@ func TestPanicFreesKeyForRetry(t *testing.T) {
 	}
 }
 
+// TestImplicitOKIsReplayed checks a handler that never calls WriteHeader (it
+// relies on net/http's implicit 200): the stored status must normalize to 200
+// so replay returns 200 instead of panicking on WriteHeader(0).
+func TestImplicitOKIsReplayed(t *testing.T) {
+	var calls atomic.Int32
+	s := New(time.Hour)
+	h := s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1) // returns without writing a status or body
+	}))
+
+	rr1 := httptest.NewRecorder()
+	h.ServeHTTP(rr1, newRequest("k1", "body"))
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("first request: status = %d, want 200", rr1.Code)
+	}
+
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, newRequest("k1", "body"))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("replay: status = %d, want 200", rr2.Code)
+	}
+	if rr2.Header().Get("Idempotent-Replay") != "true" {
+		t.Fatal("replay: missing Idempotent-Replay header")
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("handler called %d times, want 1", n)
+	}
+}
+
 // TestInFlightRetryGets409 checks decision 1: a retry that arrives while the
 // first execution is still running is rejected with 409, and the first request
 // still completes normally.
