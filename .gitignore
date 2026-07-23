@@ -1,0 +1,7 @@
+# The assessment brief — not ours to share, keep out of the bundle
+Backend Technical Assessment VectorShift.pdf
+
+# Go
+/bin/
+*.test
+*.out
