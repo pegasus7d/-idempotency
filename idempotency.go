@@ -72,7 +72,15 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 
 		rec, isNew := s.begin(key, fp)
 		if !isNew {
-			// TODO: 409 in-flight (running) / 422 fingerprint mismatch.
+			// TODO: 422 on fingerprint mismatch.
+			if rec.state == running {
+				// A first execution is still in flight for this key. The
+				// client already retries (that's why it sent a key), so reject
+				// fast rather than block a goroutine waiting for it to finish.
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "request with this key is already in progress", http.StatusConflict)
+				return
+			}
 			replay(w, rec)
 			return
 		}

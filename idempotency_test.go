@@ -45,3 +45,42 @@ func TestSameKeyRunsHandlerOnce(t *testing.T) {
 		t.Fatalf("handler called %d times, want 1", n)
 	}
 }
+
+// TestInFlightRetryGets409 checks decision 1: a retry that arrives while the
+// first execution is still running is rejected with 409, and the first request
+// still completes normally.
+func TestInFlightRetryGets409(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{})
+	s := New(time.Hour)
+	h := s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release // hold the first execution open
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte("ok"))
+	}))
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, newRequest("k1", "body"))
+		firstDone <- rr
+	}()
+
+	<-started // first request is now inside the handler, holding the key
+
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, newRequest("k1", "body"))
+	if rr2.Code != http.StatusConflict {
+		t.Fatalf("in-flight retry: status = %d, want 409", rr2.Code)
+	}
+
+	close(release)
+	first := <-firstDone
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first request: status = %d, want 201", first.Code)
+	}
+	if got := first.Body.String(); got != "ok" {
+		t.Fatalf("first request: body = %q, want %q", got, "ok")
+	}
+}
