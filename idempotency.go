@@ -63,9 +63,37 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// TODO: keyed path — check-and-set, replay/409/422.
-		next.ServeHTTP(w, r)
+
+		fp, err := fingerprint(r)
+		if err != nil {
+			http.Error(w, "cannot read request body", http.StatusBadRequest)
+			return
+		}
+
+		rec, isNew := s.begin(key, fp)
+		if !isNew {
+			// TODO: existing record — replay / 409 in-flight / 422 mismatch.
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// First time for this key: run the handler and store its response.
+		cw := &capture{ResponseWriter: w}
+		next.ServeHTTP(cw, r)
+		s.complete(rec, cw)
 	})
+}
+
+// complete records the captured response on rec and marks it completed so later
+// retries can replay it. Taken under the lock because it mutates a shared record.
+func (s *Store) complete(rec *record, cw *capture) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec.state = completed
+	rec.status = cw.status
+	rec.header = cw.Header().Clone()
+	rec.body = cw.body.Bytes()
+	rec.expiresAt = s.now().Add(s.ttl)
 }
 
 // capture wraps a ResponseWriter, forwarding everything the handler writes to
