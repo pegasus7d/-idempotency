@@ -46,6 +46,60 @@ func TestSameKeyRunsHandlerOnce(t *testing.T) {
 	}
 }
 
+// TestServerErrorAllowsReexecution checks decision 3 for 5xx: a first execution
+// that 500s leaves no record, so the retry genuinely re-runs the handler.
+func TestServerErrorAllowsReexecution(t *testing.T) {
+	var calls atomic.Int32
+	s := New(time.Hour)
+	h := s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte("ok"))
+	}))
+
+	rr1 := httptest.NewRecorder()
+	h.ServeHTTP(rr1, newRequest("k1", "body"))
+	if rr1.Code != http.StatusInternalServerError {
+		t.Fatalf("first request: status = %d, want 500", rr1.Code)
+	}
+
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, newRequest("k1", "body"))
+	if rr2.Code != http.StatusCreated {
+		t.Fatalf("retry after 500: status = %d, want 201", rr2.Code)
+	}
+
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("handler called %d times, want 2 (re-executed after 500)", n)
+	}
+}
+
+// TestClientErrorIsReplayed checks decision 3 for 4xx: a 400 is a deterministic
+// outcome of the request, so it is stored and replayed, not re-executed.
+func TestClientErrorIsReplayed(t *testing.T) {
+	var calls atomic.Int32
+	s := New(time.Hour)
+	h := s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+
+	for i := 0; i < 2; i++ {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, newRequest("k1", "body"))
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("request %d: status = %d, want 400", i, rr.Code)
+		}
+	}
+
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("handler called %d times, want 1 (4xx replayed)", n)
+	}
+}
+
 // TestInFlightRetryGets409 checks decision 1: a retry that arrives while the
 // first execution is still running is rejected with 409, and the first request
 // still completes normally.

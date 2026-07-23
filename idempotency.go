@@ -95,7 +95,7 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 		// First time for this key: run the handler and store its response.
 		cw := &capture{ResponseWriter: w}
 		next.ServeHTTP(cw, r)
-		s.complete(rec, cw)
+		s.finish(key, rec, cw)
 	})
 }
 
@@ -113,11 +113,21 @@ func replay(w http.ResponseWriter, rec *record) {
 	w.Write(rec.body)
 }
 
-// complete records the captured response on rec and marks it completed so later
-// retries can replay it. Taken under the lock because it mutates a shared record.
-func (s *Store) complete(rec *record, cw *capture) {
+// finish decides what a first execution leaves behind (decision 3):
+//   - status < 500 (success or 4xx): a deterministic outcome of the request.
+//     Store it and mark completed so retries replay the same result.
+//   - status >= 500: a transient server fault, which is exactly what the client
+//     is retrying to get past. Drop the record so the next retry re-executes.
+//
+// Taken under the lock because it mutates the shared map and record.
+func (s *Store) finish(key string, rec *record, cw *capture) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if cw.status >= 500 {
+		delete(s.recs, key)
+		return
+	}
 	rec.state = completed
 	rec.status = cw.status
 	rec.header = cw.Header().Clone()
