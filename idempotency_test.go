@@ -4,10 +4,36 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// fakeClock is a manually advanced clock for TTL tests — no time.Sleep.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// size reports how many records the store currently holds.
+func (s *Store) size() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.recs)
+}
 
 // newRequest builds a POST with the given idempotency key and body.
 func newRequest(key, body string) *http.Request {
@@ -97,6 +123,57 @@ func TestClientErrorIsReplayed(t *testing.T) {
 
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("handler called %d times, want 1 (4xx replayed)", n)
+	}
+}
+
+// TestRetryAfterTTLReexecutes checks decision 4: once a completed record's TTL
+// has passed, the same key is treated as a fresh request and re-executes. Uses
+// a fake clock, never time.Sleep.
+func TestRetryAfterTTLReexecutes(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)}
+	var calls atomic.Int32
+	s := New(time.Hour)
+	s.now = clock.Now
+	h := s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+
+	rr1 := httptest.NewRecorder()
+	h.ServeHTTP(rr1, newRequest("k1", "body"))
+
+	clock.Advance(2 * time.Hour) // past the 1h TTL
+
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, newRequest("k1", "body"))
+
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("handler called %d times, want 2 (re-executed after TTL)", n)
+	}
+}
+
+// TestSweepEvictsExpiredKeepsRunning checks the janitor's sweep: an expired
+// completed record is removed, but a running record is kept regardless of age.
+func TestSweepEvictsExpiredKeepsRunning(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)}
+	s := New(time.Hour)
+	s.now = clock.Now
+
+	// A completed record whose TTL is already in the past.
+	s.recs["done"] = &record{state: completed, expiresAt: clock.Now().Add(-time.Minute)}
+	// A running record with no expiry — an execution in flight.
+	s.recs["live"] = &record{state: running}
+
+	s.sweep()
+
+	if _, ok := s.recs["done"]; ok {
+		t.Fatal("sweep did not evict the expired completed record")
+	}
+	if _, ok := s.recs["live"]; !ok {
+		t.Fatal("sweep wrongly evicted a running record")
+	}
+	if n := s.size(); n != 1 {
+		t.Fatalf("store size = %d, want 1", n)
 	}
 }
 
