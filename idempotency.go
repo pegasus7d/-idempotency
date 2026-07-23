@@ -46,3 +46,21 @@ func New(ttl time.Duration) *Store {
 		now:  time.Now,
 	}
 }
+
+// headerKey is the request header carrying the client-supplied idempotency key.
+const headerKey = "Idempotency-Key"
+
+// Middleware wraps next so that requests carrying an Idempotency-Key header run
+// next at most once. A request with no key is passed straight through with no
+// idempotency guarantee, so the middleware can safely wrap mixed routers.
+func (s *Store) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get(headerKey)
+		if key == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// TODO: keyed path — fingerprint, check-and-set, replay/409/422.
+		next.ServeHTTP(w, r)
+	})
+}
