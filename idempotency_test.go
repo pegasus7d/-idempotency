@@ -84,3 +84,30 @@ func TestInFlightRetryGets409(t *testing.T) {
 		t.Fatalf("first request: body = %q, want %q", got, "ok")
 	}
 }
+
+// TestSameKeyDifferentBodyGets422 checks decision 2: reusing a key for a
+// different request is rejected with 422, and the handler does not run again.
+func TestSameKeyDifferentBodyGets422(t *testing.T) {
+	var calls atomic.Int32
+	s := New(time.Hour)
+	h := s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+
+	rr1 := httptest.NewRecorder()
+	h.ServeHTTP(rr1, newRequest("k1", "body-A"))
+	if rr1.Code != http.StatusCreated {
+		t.Fatalf("first request: status = %d, want 201", rr1.Code)
+	}
+
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, newRequest("k1", "body-B"))
+	if rr2.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mismatched retry: status = %d, want 422", rr2.Code)
+	}
+
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("handler called %d times, want 1", n)
+	}
+}

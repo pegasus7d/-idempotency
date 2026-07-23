@@ -72,7 +72,14 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 
 		rec, isNew := s.begin(key, fp)
 		if !isNew {
-			// TODO: 422 on fingerprint mismatch.
+			if rec.fingerprint != fp {
+				// Same key, different request (body or route). The key no
+				// longer identifies one operation, so we refuse rather than
+				// answer the wrong question. Checked before running/completed
+				// because a mismatched key is invalid either way.
+				http.Error(w, "idempotency key reused for a different request", http.StatusUnprocessableEntity)
+				return
+			}
 			if rec.state == running {
 				// A first execution is still in flight for this key. The
 				// client already retries (that's why it sent a key), so reject
