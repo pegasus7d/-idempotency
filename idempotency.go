@@ -199,7 +199,12 @@ func (s *Store) begin(key string, fp [32]byte) (rec *record, isNew bool) {
 	defer s.mu.Unlock()
 
 	if existing, ok := s.recs[key]; ok {
-		return existing, false
+		// A completed record past its TTL is treated as absent: the retry
+		// window has closed, so this counts as a fresh request. Running records
+		// are never expired here — an execution in flight still owns the key.
+		if !(existing.state == completed && s.now().After(existing.expiresAt)) {
+			return existing, false
+		}
 	}
 	rec = &record{state: running, fingerprint: fp}
 	s.recs[key] = rec
