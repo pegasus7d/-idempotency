@@ -68,6 +68,23 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 	})
 }
 
+// begin is the atomic check-and-set at the heart of the library. Under the lock
+// it either returns the record already stored for key (isNew=false), or creates
+// a fresh running record, inserts it, and returns it (isNew=true). This is the
+// only place a key transitions nil->running, so at most one caller per key ever
+// gets isNew=true and is allowed to execute the handler.
+func (s *Store) begin(key string, fp [32]byte) (rec *record, isNew bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if existing, ok := s.recs[key]; ok {
+		return existing, false
+	}
+	rec = &record{state: running, fingerprint: fp}
+	s.recs[key] = rec
+	return rec, true
+}
+
 // fingerprint reads r's body and returns a SHA-256 over method+path+body, which
 // identifies "the same request". It restores r.Body so the handler can still
 // read it. The separators keep fields from blurring together (e.g. so path "a"
