@@ -6,6 +6,9 @@
 package idempotency
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -60,7 +63,30 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// TODO: keyed path — fingerprint, check-and-set, replay/409/422.
+		// TODO: keyed path — check-and-set, replay/409/422.
 		next.ServeHTTP(w, r)
 	})
+}
+
+// fingerprint reads r's body and returns a SHA-256 over method+path+body, which
+// identifies "the same request". It restores r.Body so the handler can still
+// read it. The separators keep fields from blurring together (e.g. so path "a"
+// + body "b" can't collide with path "ab" + empty body).
+func fingerprint(r *http.Request) ([32]byte, error) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+
+	h := sha256.New()
+	h.Write([]byte(r.Method))
+	h.Write([]byte{0})
+	h.Write([]byte(r.URL.Path))
+	h.Write([]byte{0})
+	h.Write(body)
+
+	var fp [32]byte
+	copy(fp[:], h.Sum(nil))
+	return fp, nil
 }
