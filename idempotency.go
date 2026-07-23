@@ -94,9 +94,35 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 
 		// First time for this key: run the handler and store its response.
 		cw := &capture{ResponseWriter: w}
-		next.ServeHTTP(cw, r)
+		panicked := true // set to false only if the handler returns normally
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					// The handler panicked before finishing. Drop the record so
+					// the key is not a permanent running tombstone, then fail
+					// this request. A retry will re-execute from scratch.
+					s.remove(key)
+					if !cw.wroteHeader {
+						cw.WriteHeader(http.StatusInternalServerError)
+					}
+				}
+			}()
+			next.ServeHTTP(cw, r)
+			panicked = false
+		}()
+		if panicked {
+			return
+		}
 		s.finish(key, rec, cw)
 	})
+}
+
+// remove deletes a key's record under the lock. Used when an execution leaves
+// nothing worth remembering (panic).
+func (s *Store) remove(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.recs, key)
 }
 
 // replay writes a completed record's stored response back to the caller. The

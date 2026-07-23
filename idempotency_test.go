@@ -100,6 +100,36 @@ func TestClientErrorIsReplayed(t *testing.T) {
 	}
 }
 
+// TestPanicFreesKeyForRetry checks that a handler panic does not leave the key
+// stuck running: the request fails with 500 and a later retry re-executes.
+func TestPanicFreesKeyForRetry(t *testing.T) {
+	var calls atomic.Int32
+	s := New(time.Hour)
+	h := s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			panic("boom")
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte("ok"))
+	}))
+
+	rr1 := httptest.NewRecorder()
+	h.ServeHTTP(rr1, newRequest("k1", "body"))
+	if rr1.Code != http.StatusInternalServerError {
+		t.Fatalf("panicking request: status = %d, want 500", rr1.Code)
+	}
+
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, newRequest("k1", "body"))
+	if rr2.Code != http.StatusCreated {
+		t.Fatalf("retry after panic: status = %d, want 201", rr2.Code)
+	}
+
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("handler called %d times, want 2 (re-executed after panic)", n)
+	}
+}
+
 // TestInFlightRetryGets409 checks decision 1: a retry that arrives while the
 // first execution is still running is rejected with 409, and the first request
 // still completes normally.
