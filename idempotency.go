@@ -68,6 +68,34 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 	})
 }
 
+// capture wraps a ResponseWriter, forwarding everything the handler writes to
+// the real client while also recording the status and body so we can store them
+// for replay. status defaults to 200 because a handler that writes a body
+// without calling WriteHeader implies 200 (same rule net/http uses).
+type capture struct {
+	http.ResponseWriter
+	status      int
+	body        bytes.Buffer
+	wroteHeader bool
+}
+
+func (c *capture) WriteHeader(status int) {
+	if c.wroteHeader {
+		return // net/http ignores repeat calls; mirror that so status is accurate
+	}
+	c.status = status
+	c.wroteHeader = true
+	c.ResponseWriter.WriteHeader(status)
+}
+
+func (c *capture) Write(b []byte) (int, error) {
+	if !c.wroteHeader {
+		c.WriteHeader(http.StatusOK) // implicit 200 on first write
+	}
+	c.body.Write(b) // tee a copy for storage
+	return c.ResponseWriter.Write(b)
+}
+
 // begin is the atomic check-and-set at the heart of the library. Under the lock
 // it either returns the record already stored for key (isNew=false), or creates
 // a fresh running record, inserts it, and returns it (isNew=true). This is the
