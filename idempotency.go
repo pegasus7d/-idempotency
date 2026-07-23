@@ -72,8 +72,8 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 
 		rec, isNew := s.begin(key, fp)
 		if !isNew {
-			// TODO: existing record — replay / 409 in-flight / 422 mismatch.
-			next.ServeHTTP(w, r)
+			// TODO: 409 in-flight (running) / 422 fingerprint mismatch.
+			replay(w, rec)
 			return
 		}
 
@@ -82,6 +82,20 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 		next.ServeHTTP(cw, r)
 		s.complete(rec, cw)
 	})
+}
+
+// replay writes a completed record's stored response back to the caller. The
+// Idempotent-Replay header tells the client this is a cached result, not a fresh
+// execution. Header, then status, then body — the order net/http requires.
+func replay(w http.ResponseWriter, rec *record) {
+	for k, vs := range rec.header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.Header().Set("Idempotent-Replay", "true")
+	w.WriteHeader(rec.status)
+	w.Write(rec.body)
 }
 
 // complete records the captured response on rec and marks it completed so later
