@@ -70,6 +70,7 @@ func (s *Store) check(key string, fp [32]byte) (rec *record, out outcome) {
 		// A completed record past its TTL is treated as absent: the retry
 		// window has closed, so this counts as a fresh request. Running records
 		// are never expired here — an execution in flight still owns the key.
+		// not (completed and expired )
 		if !(existing.state == completed && s.now().After(existing.expiresAt)) {
 			switch {
 			case existing.fingerprint != fp:
